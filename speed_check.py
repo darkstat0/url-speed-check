@@ -1,4 +1,6 @@
 import argparse
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import http.client
 import sys
 import time
@@ -9,6 +11,23 @@ import urllib.request
 
 DEFAULT_REQUESTS_COUNT = 10
 CHUNK_SIZE = 64 * 1024
+MAX_RATE_LIMIT_RETRIES = 3
+
+
+def retry_after_seconds(value, retry_number):
+    if value:
+        try:
+            return max(0.0, float(value))
+        except ValueError:
+            try:
+                retry_at = parsedate_to_datetime(value)
+                if retry_at.tzinfo is None:
+                    retry_at = retry_at.replace(tzinfo=timezone.utc)
+                return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+            except (TypeError, ValueError, OverflowError):
+                pass
+
+    return float(2 ** (retry_number - 1))
 
 
 class SpeedCheckError(Exception):
@@ -25,27 +44,48 @@ def measure_download_speed(url, count, timeout):
     }
 
     for attempt in range(1, count + 1):
-        request = urllib.request.Request(url, headers=headers, method="GET")
-        start_time = time.perf_counter()
+        for retry_number in range(MAX_RATE_LIMIT_RETRIES + 1):
+            request = urllib.request.Request(url, headers=headers, method="GET")
+            start_time = time.perf_counter()
 
-        try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                downloaded = 0
-                while True:
-                    chunk = response.read(CHUNK_SIZE)
-                    if not chunk:
-                        break
-                    downloaded += len(chunk)
-        except (
-            urllib.error.URLError,
-            TimeoutError,
-            OSError,
-            http.client.HTTPException,
-            ValueError,
-        ) as exc:
-            raise SpeedCheckError(f"Запрос #{attempt} не выполнен: {exc}") from exc
+            try:
+                with urllib.request.urlopen(request, timeout=timeout) as response:
+                    downloaded = 0
+                    while True:
+                        chunk = response.read(CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        downloaded += len(chunk)
+            except urllib.error.HTTPError as exc:
+                if exc.code != 429 or retry_number == MAX_RATE_LIMIT_RETRIES:
+                    raise SpeedCheckError(
+                        f"Запрос #{attempt} не выполнен: {exc}"
+                    ) from exc
 
-        elapsed = time.perf_counter() - start_time
+                delay = retry_after_seconds(
+                    exc.headers.get("Retry-After"), retry_number + 1
+                )
+                exc.close()
+                print(
+                    f"Сервер ограничил частоту запросов (HTTP 429); "
+                    f"повтор через {delay:g} с "
+                    f"({retry_number + 1}/{MAX_RATE_LIMIT_RETRIES})",
+                    file=sys.stderr,
+                )
+                time.sleep(delay)
+                continue
+            except (
+                urllib.error.URLError,
+                TimeoutError,
+                OSError,
+                http.client.HTTPException,
+                ValueError,
+            ) as exc:
+                raise SpeedCheckError(f"Запрос #{attempt} не выполнен: {exc}") from exc
+
+            elapsed = time.perf_counter() - start_time
+            break
+
         total_bytes += downloaded
         total_time += elapsed
         print(
